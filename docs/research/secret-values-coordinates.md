@@ -176,17 +176,92 @@ Related, for completeness: an addon can ask whether map restrictions are active 
 ([`RestrictedActionsConstantsDocumentation.lua`](https://github.com/Gethe/wow-ui-source/blob/forever/Interface/AddOns/Blizzard_APIDocumentationGenerated/RestrictedActionsConstantsDocumentation.lua)).
 That is the clean way to degrade gracefully if the situation ever changes.
 
-### Weak corroboration from the addon ecosystem
+### Corroboration from shipping Forever addons
 
-Treat this paragraph as **weak evidence** — it is forum and changelog material, not a contract.
-Coordinate addons are reported to be alive post-Midnight: TomTom's recent releases (v4.2.3,
-v4.2.11) are still actively hardening *nil*-coordinate handling and fallback coords
-([CurseForge changelog](https://www.curseforge.com/wow/addons/tomtom/files/7482943)) — work that
-would be pointless if the values had become opaque. By contrast, addons that died to Secret Values
-died over **unit identity and health**, e.g. RareTrackerCore's author discontinuing it for that
-reason ([CurseForge](https://www.curseforge.com/wow/addons/raretrackercore-rt)). The failure
-pattern in the wild matches the API contract above: combat/unit telemetry restricted, map position
-not.
+This is the strongest non-Blizzard evidence, and it is better than changelog chatter: production
+pin addons ship Forever builds and have *not* needed coordinate guards.
+
+**HereBeDragons 2.18-release** — the coordinate library nearly every pin addon depends on — declares
+`## Interface: 11509,16001,20506,50504,120100,120105` and contains real Forever branching:
+
+```lua
+local WoWForever = (WOW_PROJECT_ID == WOW_PROJECT_CAMELOT)
+```
+
+Its release notes read *"Update World Map Data and zone walking for Forever / Add Forever to the
+TOC / Disable transform data on Forever"*. Decisively: **it contains no secret-value guards at all**,
+and no one has filed for any. A library whose entire job is coordinate conversion would be the first
+casualty if coordinates were opaque.
+
+Also shipping with Interface `16001`: **HandyNotes** v1.6.32 (commit "Update TOC for Forever", no
+secret-value issues in its tracker), **Mapster** 1.14.0, **Questie** (dedicated `Questie_Forever.toc`),
+**OpenMap**, **Leatrix Maps**, **TomTom** (v4.3.10 "Update TOC to include WoW: Forever support").
+
+By contrast, the addons that *died* to Secret Values died over **unit identity and health** — e.g.
+RareTrackerCore's author discontinuing it for that reason
+([CurseForge](https://www.curseforge.com/wow/addons/raretrackercore-rt)). The failure pattern in the
+wild matches the API contract exactly: combat and unit telemetry restricted, map position not.
+
+**Recommendation: build on HereBeDragons rather than rolling our own coordinate conversion.** It
+already carries Forever-specific branches and zone-walking data we would otherwise have to
+rediscover.
+
+### The real Secret Values hazard for this addon is *strings*, not coordinates
+
+This is the most actionable finding of the whole investigation, and it is **not** what the ticket
+expected to find.
+
+Secret Values break pin addons **indirectly, through secret strings used as table keys**. The
+decisive real-world case is
+[AllTheThings #2646](https://github.com/ATTWoWAddon/AllTheThings/issues/2646):
+
+```
+TomTom.lua:1011: attempted to perform indexed assignment on a table
+that cannot be indexed with secret keys
+```
+
+TomTom builds its waypoint key from an NPC name; inside an instance that name is a secret string;
+using it as a table key throws. Recall from the rules above that **using a secret as a table key is
+forbidden**, and worse, if untainted code ever stores a secret as a key the table is *irrevocably*
+flagged inaccessible.
+
+**Why this matters to us specifically:** this addon is organised around **Area** names from
+achievement criteria, and the natural implementation is `pinsByAreaName[name] = pin`. That is
+precisely the TomTom failure shape. Mitigations:
+
+- Key pins and caches by **`areaID` / `uiMapID` (numbers)**, never by display name. Names are for
+  rendering only.
+- Where a name must be keyed, guard it: `if issecretvalue(name) then return end`.
+
+Secondly, **world-map taint is a live problem in Forever**, independent of secrets — see Questie
+[#8298](https://github.com/Questie/Questie/issues/8298), *"Stop Questie from tainting the world map's
+pins on Forever"*. Forever ships a new `Blizzard_MapCanvasSecureUtil` addon (`LoadFirst: 1`, a
+`RequiredDep` of `Blizzard_MapCanvas`) providing `MapCanvasSecureUtil.CreateHandlerRegistry()` — a
+taint-tolerant handler registry using `securecallfunction`/`rawget` so that tainted addon canvas
+handlers cannot poison Blizzard's. Follow that pattern for any canvas click/cursor handler.
+
+### Correcting a premise: "1000+ retail globals removed"
+
+The project's framing (and this ticket's) carries the claim that 1000+ retail interface globals were
+removed in Forever. That figure needs qualifying, because it could wrongly imply the map framework
+is gone.
+
+The source is warcraft.wiki.gg's
+[Patch 1.60.1/API changes](https://warcraft.wiki.gg/wiki/Patch_1.60.1/API_changes) diff, where
+**FrameXML** shows *Added (491) / Removed (1060)* — those are FrameXML helper functions, not the
+`C_*` API. The actual counts are:
+
+| Surface | Added | Removed |
+| --- | --- | --- |
+| Global API | 188 | **7** |
+| Widgets | 7 | **0** |
+| FrameXML | 491 | 1060 |
+
+The 7 removed global APIs are `AbandonSkill`, `BNSetBlocked`, `GetPetFoodTypes`,
+`SetBarSlotFromIntro`, `C_PaperDollInfo.CanCursorCanGoInSlot`, and two `C_TransmogOutfitInfo`
+weapon-slot functions — **none map-related**. The strings `MapCanvas`, `DataProvider`, `AcquirePin`,
+`MapPoiPin` and `WorldMap*` appear **nowhere** on that page, added or removed. No widget methods
+were removed at all, so the whole minimap blob/ring API survives.
 
 ### Not a secrecy problem, but still a real constraint
 
@@ -204,12 +279,29 @@ telemetry is not.**
 
 ## Implications for the addon
 
-- **Pins are safe.** `C_Map.GetBestMapForUnit` → `C_Map.GetPlayerMapPosition` → `:GetXY()` gives
-  normalized 0-1 numbers, and `MapCanvasPinMixin:SetPosition(normalizedX, normalizedY)` is plain
-  Lua that stores them and forwards to `MapCanvasMixin:SetPinPosition`
+- **Pins are safe, and the whole canvas framework is intact.** `C_Map.GetBestMapForUnit` →
+  `C_Map.GetPlayerMapPosition` → `:GetXY()` gives normalized 0-1 numbers, and
+  `MapCanvasPinMixin:SetPosition(normalizedX, normalizedY)` is plain Lua that stores them and
+  forwards to `MapCanvasMixin:SetPinPosition`
   ([`MapCanvas_DataProviderBase.lua` L414-419](https://github.com/Gethe/wow-ui-source/blob/forever/Interface/AddOns/Blizzard_MapCanvas/MapCanvas_DataProviderBase.lua)).
   Because that path does arithmetic in Lua, it would have *errored* on secrets — another sign the
   intended inputs are real numbers.
+
+  Verified present in the `forever` tree: `Blizzard_MapCanvas`, `Blizzard_SharedMapDataProviders`
+  (~45 providers), `MapCanvasDataProviderMixin`, `MapCanvasPinMixin`, `MapCanvasMixin`,
+  `AddDataProvider`/`RemoveDataProvider`, `AcquirePin`, `RemoveAllPinsByTemplate`,
+  `EnumeratePinsByTemplate`. `WorldMapFrame` inherits `MapCanvasFrameTemplate`, so
+  `WorldMapFrame:AddDataProvider(...)` resolves. `C_Map.SetUserWaypoint` and the full `C_Navigation`
+  / `C_SuperTrack` surface also exist.
+
+  Two practical notes: **`MapCanvasPinTemplate` does not exist** (it isn't a retail global either) —
+  define your own template and mix in `MapCanvasPinMixin`, with base templates
+  `BaseMapPoiPinTemplate` / `SuperTrackableMapPinTemplate` available. And
+  `MapCanvasMixin:ApplyPinPosition` does *nudge* arithmetic on the coordinates
+  (`x = normalizedX + nudgeVectorX * finalNudgeFactor`), so a secret coordinate would throw there
+  even though `SetPosition` itself would accept it; `pin:ClearNudgeSettings()` / `IgnoresNudging`
+  sidesteps it. (That last point is inference from source, **not** documented, and unverified
+  in game — it only matters if coordinates ever do turn secret.)
 - **The Trail is viable.** Distance, ordering and interpolation between **Target Point**s are
   ordinary arithmetic on ordinary numbers. No `C_CurveUtil`/`C_DurationUtil`-style opaque-value
   workaround is needed.
