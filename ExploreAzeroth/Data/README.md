@@ -34,3 +34,33 @@ dependency on OpenMap being installed.
 
 OpenMap's code, data tables and tools are MIT, but the **map art is Blizzard's** and is not covered
 by that licence. We vendor only this data table. No textures, ever.
+
+## `OpenMapReveal.lua`
+
+Verbatim copy of `OpenMap/Data/Forever/Reveal.lua`, same source and licence as above. Fetched
+2026-12-16; the installed CurseForge build (v0.8.19.1) and upstream `main` are byte-identical.
+
+Two tables, both bearing on correctness:
+
+- `ns.MapReveal[UiMapArtID]["w:h:x:y"] = "fileIDs, row-major"` — **the full overlay set** for 84 map
+  arts. The client only ever reports the *explored* subset, so this is the other half of
+  `full − explored`, and the reason that subtraction is possible at all.
+- `ns.MapRevealCriteria[UiMapArtID]["w:h:x:y"] = { achievementID, criteriaID }` — **the criterion
+  join**, present for the **38 arts** where a piece is not its own place. That count matches, exactly,
+  the independently-derived "38 of 43 zones" art-remapping trap recorded on issue #3.
+
+### Matching client textures to any of these tables
+
+`GetExploredMapTextures` returns **padded texture dimensions** where these tables store the overlay's
+**true size** at the same offset — a live sample returned `128x128 at (241,92)` for a piece stored as
+`90:80:241:92`, and `MapRevealCriteria` keys look padded (`256:256:…`) where `MapReveal` keys do not.
+So **never match on the full `"w:h:x:y"` string across tables; match on the offset pair.** Offsets
+were unique within every zone checked, but the probe measures collisions, because that assumption
+failing is the one thing that would break this approach.
+
+## Not vendored (yet)
+
+`FlightData.lua` — the complete flight network: `nodes[id] = { name, continentID, worldX, worldY,
+factions }` and `paths[i] = { from, to, length (yards), cost (copper), { x1, y1, … } }`. This is
+**Explore Mode's Transport Link graph, prebuilt**, and removes most of the hard data-gathering from
+v2. Deliberately left out of v1 to keep it lean; vendor it when Explore Mode starts.
