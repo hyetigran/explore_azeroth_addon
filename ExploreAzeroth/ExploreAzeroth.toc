@@ -1,0 +1,10 @@
+## Interface: 16001
+## Title: Explore Azeroth
+## Notes: Marks unexplored areas so you can finish the exploration achievements.
+## Author: hyetigran
+## Version: 0.0.1-dev
+## X-License: MIT
+## SavedVariables: ExploreAzerothDB
+
+Data\OpenMapExplore.lua
+Core.lua
