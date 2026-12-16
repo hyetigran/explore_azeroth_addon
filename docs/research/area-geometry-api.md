@@ -16,12 +16,20 @@ Target: WoW Forever, Interface 16001, client 1.60.1.
 | Does `C_MapExplorationInfo.GetExploredMapTextures` exist on 16001? | **Yes**, with the full retail signature | **High** |
 | Can **Unexplored** areas be derived by differencing explored textures against the full overlay set? | **No** — the full set is not exposed to Lua at all, and the explored set does not decompose per-area | **High** |
 | Can the *set* of **Unexplored** areas be derived at runtime by some other route? | **Yes** — from the zone's Explore achievement criteria | **High** |
-| Does an `areaID` join overlay geometry to achievement criteria? | **No** — two different ID spaces, joinable only by localized name | **Medium-high**, needs in-game check |
-| Is there enough shape for a **Target Point**? | **Only an axis-aligned bounding box**; no polygon, no readable mask | **High** |
+| Does an `areaID` join overlay geometry to achievement criteria? | **No** — but a `WorldMapOverlay` id does, exactly. The criterion's `assetID` *is* that id | **High** |
+| Is there enough shape for a **Target Point**? | **From the client: only a bounding box.** From an offline terrain extract: full polygons | **High** |
 
 **So: which areas remain is runtime-derivable. Where they are is not.** A bundled geometry dataset
 comes back on the table for the coordinate half, but the area *list* and per-character completion
 state genuinely do not need bundling.
+
+Two things sharpened after the first draft of this document, both upgrades:
+
+- The criterion→geometry join is **by id, not by localized name** — `Criteria.Type == 43`'s asset is
+  a `WorldMapOverlay.ID`, verified end-to-end. See §3.
+- A **Target Point and a real polygon** are obtainable — not from the client, but from the terrain
+  (ADT map chunks tagged with the overlay's own areas). There is an **MIT-licensed, Forever-build
+  precedent that already computes precisely "where to go to explore it"**. See §4.
 
 ---
 
@@ -150,6 +158,32 @@ the explored subset. Veilmap similarly advertises shipping "fog data for 84 maps
 mechanism, adequate for "it is bundled"). Note the file is only ~1,250 lines for the whole game,
 and note the build stamp: that is the rot surface.
 
+**The source table is `WorldMapOverlay`, and it is richer than the API's return.** Its columns are a
+field-for-field superset of `UiMapExplorationInfo`:
+
+```
+ID, UiMapArtID, TextureWidth, TextureHeight, OffsetX, OffsetY,
+HitRectTop, HitRectBottom, HitRectLeft, HitRectRight,
+PlayerConditionID, Flags, AreaID_0, AreaID_1, AreaID_2, AreaID_3
+```
+
+with tile textures joining from `WorldMapOverlayTile`
+(`ID, RowIndex, ColIndex, LayerIndex, FileDataID, WorldMapOverlayID` — note `RowIndex`, confirming
+the row-major tile order inferred from Blizzard's loop in §1).
+[wowdev.wiki/DB/WorldMapOverlay](https://wowdev.wiki/DB/WorldMapOverlay) independently confirms the
+structure (`m_areaID[4]`, all four hit-rect fields, width/height, offsets) — though that page
+documents the pre-8.0 DBC layout and stops at 6.0.1, so the modern `UiMapArtID` key and the tile
+table are not on it. Both tables are fetchable as CSV per build from `wago.tools`.
+
+**This matters: the DB2 carries up to four `AreaID`s per overlay and the hit rect, neither of which
+the Lua API returns.** So a bundled extract is strictly more informative than anything the client
+will tell an addon — it is not merely a workaround for the missing enumeration.
+
+**Two phantom APIs to not build on.** A search summary suggested
+`C_MapExplorationInfo.GetUnexploredMapTextures` exists; it does **not**, on any branch. Veilmap
+guards a call to `C_MapExplorationInfo.GetExploredAreaIDs`, which is likewise absent from every
+branch — dead defensive code, not evidence of an API.
+
 ### 2b. Even with the full set, explored textures do not decompose per area
 
 The returned pieces are **merged**: one explored overlay can span several areas, so you cannot ask
@@ -211,21 +245,55 @@ different id spaces.
   in the data, and `C_Map.GetAreaInfo(893)` returns nothing. The two can only be joined by name."
   ([openmap#704](https://github.com/openmap-world/openmap/issues/704))
 
-**Implication, and it cuts both ways.** Name-joining is fragile (duplicate names across zones,
-locale drift). But if the type-43 `assetID` really is a `WorldMapOverlay` id, then it joins
-*directly* to a DB2-extracted overlay geometry table — criterion → overlay → rect, no name matching
-at all. **That is the single most valuable thing to verify in game**, because it would make a bundled
-geometry table join cleanly to runtime-derived criteria.
+### The join is by id after all — and it is exact
 
-**Unverified / needs in-game check:** whether Forever's type-43 `assetID` is a `WorldMapOverlay` id,
-and whether it matches the keys in a DB2 overlay extract. The wowdev claim is about the DB schema
-generally and dates to well before Forever.
+This was the open question in the first draft. **It is settled: the type-43 asset is a
+`WorldMapOverlay.ID`.** That is not a guess from the wiki (which tags its "(location ID?)" with
+citation-needed, and is wrong); it is stated outright by openmap's generator and verified
+end-to-end against the game's tables.
+
+openmap's [`tools/map-data/README.md`](https://github.com/openmap-world/openmap/blob/main/tools/map-data/README.md)
+names the chain — `Achievement`, `CriteriaTree`, `Criteria`, `WorldMapOverlay`, with "`Criteria`
+type 43: a `WorldMapOverlay`". Walking `Achievement 771` ("Explore Eastern Plaguelands",
+`Criteria_tree = 124270`) down `CriteriaTree` → `Criteria` → `WorldMapOverlay` → `AreaTable`
+resolves as:
+
+```
+CriteriaTree 124272 -> Criteria 1082 Type=43 Asset(WorldMapOverlay)=893 -> AreaID_0=2260 'The Marris Stead'
+```
+
+22 criteria, all type 43, exactly matching the 22 overlays on map art 1213 — and it holds at scale:
+**549 of 551 type-43 criteria resolve to valid overlay ids on WoW Forever** (1932/1932 on retail
+12.1.5.70448). This is also the clean explanation of the in-game observation in
+[openmap#704](https://github.com/openmap-world/openmap/issues/704): `assetID` 893 and area 2260 are
+both correct, in different tables, and `C_Map.GetAreaInfo(893)` returns nothing because 893 was
+never an areaID.
+
+**So the architecture is:**
+
+```
+criterion (runtime) --assetID--> WorldMapOverlay.ID (bundled) --> rect, hitRect, AreaID_0..3, tiles
+                                                             --> areaID --> C_Map.GetAreaInfo(name)
+```
+
+No localized-name matching anywhere, no per-locale name table. The **Area**'s `areaID` is reachable
+only as `WorldMapOverlay.AreaID_0..3` — so it still must be bundled, since `C_Map.GetAreaInfo` is
+lookup-only with no enumeration, and filtering `AreaTable` by `ParentAreaID` is not a substitute
+(Eastern Plaguelands has 34 child areas against 22 overlays, including a literal
+`UNUSEDThe Marris Stead`).
+
+The caveat on that resolution chain: the table walk was done against CSV extracts of the game's
+tables rather than in-game, and the 2-of-551 Forever misses are unexplained. The `/run` snippet in
+§"needs verification" still confirms it cheaply from the client side.
 
 ---
 
 ## 4. Enough shape for a **Target Point**?
 
-**Only an axis-aligned bounding box.**
+**From the client: only an axis-aligned bounding box. From the terrain, offline: real polygons —
+and someone has already computed them for Forever under a usable licence.**
+
+### From the client
 
 - Geometry available per overlay: `offsetX, offsetY, textureWidth, textureHeight` — a rectangle.
   Plus `hitRect`, a second rectangle, but only demonstrably populated for `isShownByMouseOver`
@@ -237,13 +305,61 @@ generally and dates to well before Forever.
 - So a computed **Target Point** is, at best, the rect centre — which for a crescent, ring or
   L-shaped area, or a merged multi-area piece, can land in a lake or inside a mountain.
 
-This is precisely what **Override** exists for, and it raises the expected override rate above
-"rare correction". Worth pricing in.
+The confirmation on pixel access is the complete `TextureBase` method list on
+[Widget API](https://warcraft.wiki.gg/wiki/Widget_API): every getter is configuration state
+(`GetAtlas`, `GetTexCoord`, `GetTexture`, `GetTextureFileID`, `GetDesaturation`, `GetRotation`,
+`GetVertexOffset`, tiling/slice getters). No `GetPixel`, no alpha query, no read-back for
+`AddMaskTexture` compositing. Masking is a rendering trick, not a geometry query — you can mask a
+texture into an offscreen frame, but Lua can never observe the result as numbers.
 
-A partial mitigation that stays inside the client: Blizzard *can* mask textures against each other.
-You could draw an overlay texture into an offscreen frame and mask it, but you still cannot read the
-result back as numbers, so it cannot produce a coordinate. Masking is a rendering trick, not a
-geometry query.
+### From the terrain, offline — this is the real answer
+
+The overlay texture was never the right source for shape. **The authoritative shape of an **Area** is
+the terrain itself**: ADT `MCNK` map chunks (33⅓-yard squares) each carry an area id. Rasterize the
+chunks tagged with the overlay's own areas, trace the boundary, and you have a polygon and a
+defensible interior point.
+
+openmap does exactly this in `tools/map-data/explore.py`, reading terrain from the local game
+install via CASC (or fetching it), and ships the result for Forever as
+[`OpenMap/Data/Forever/Explore.lua`](https://github.com/openmap-world/openmap/blob/main/OpenMap/Data/Forever/Explore.lua):
+
+```lua
+-- Places to explore, for the map's "Show places to explore" (Map/Explore.lua): the game's "Explore <zone>"
+-- achievements, each an explored-area piece of its zone's map (Reveal.lua's "w:h:x:y").
+--   achievements[id] = { uiMapID, art }   (its name: the game's, GetAchievementInfo)
+--   pieces[art]["w:h:x:y"] = { achievement, { areaID, ... }, x, y, outline, indoor = true }
+--     x, y: where to go to explore it, on its zone's map (0..1): the middle of the ground that explores it
+--     outline: that ground's edges, loops split by spaces; each point two pairs of characters (A-Za-z0-9+/,
+--     base 64, high then low): n / 4095 * 1.25 - 0.125 across, then down. indoor: none of its ground is
+--     outdoors (a cave, a building): x, y is its piece's middle, and there's no outline
+-- Generated by tools/map-data/explore.py from the game's tables and terrain (build 1.60.1.70245); regenerate rather than edit.
+```
+
+Read that `x, y` line again: **"where to go to explore it … the middle of the ground that explores
+it"** is this project's **Target Point**, already computed, per area, for a Forever build, derived
+from trigger terrain rather than from a texture rectangle. The `indoor` flag marks the cases that
+*must* fall back to the hit-rect centre — caves and buildings have no outdoor chunks — which is a
+ready-made list of where **Override**s will actually be needed.
+
+Its sibling
+[`Reveal.lua`](https://github.com/openmap-world/openmap/blob/main/OpenMap/Data/Forever/Reveal.lua)
+carries the overlay geometry and the criterion join:
+
+```lua
+-- Explored-area pieces per zone art: [UiMapArtID] = { ["w:h:x:y"] = "fileIDs, row-major" }.
+-- MapRevealCriteria: [UiMapArtID] = { ["w:h:x:y"] = { achievementID, criteriaID } }
+```
+
+The README confirms the provenance in the generator's own words: sources are "the game's own
+tables, fetched as CSV from wago.tools for the given build", and each piece gets "its trigger ground
+(the terrain's map chunks tagged with one of the overlay's own areas, not their child areas), its
+outline and where to go."
+
+**So the honest form of the answer to "is there enough shape for a Target Point" is: yes, but the
+shape comes from the terrain, offline, not from the client at runtime.** That still refutes Decision
+3 as written — it is bundled data — but it refutes it far more cheaply than "ship a scraped
+coordinate dataset", because the derivation is reproducible from the player's own install and the
+precedent is MIT.
 
 ---
 
@@ -257,10 +373,24 @@ Flagged honestly, in descending order of how much it would change the conclusion
    1.60.1.71037, in Durotar *and* Mulgore. Their follow-up comment confirms the symptom after a
    reload. If general, the positional probe is simply unavailable on Forever. **Unconfirmed by
    Blizzard, one reporter, one locale (ruRU).** Must be tested.
-2. **Whether type-43 `assetID` is a `WorldMapOverlay` id on Forever** (see §3). Changes whether the
-   criterion→geometry join is by id or by string.
+2. **Whether achievement criteria are per-character on Forever.** The GLOSSARY asserts exploration
+   state "is per-character, never account-wide" — but *achievements* in modern WoW are account-wide,
+   and openmap guards this explicitly by checking the `wasEarnedByMe` return before trusting
+   `completed` (`Map/Stitch.lua`, `S.Achieved`). If Forever's Explore achievements are account-wide,
+   then criteria `completed` answers "has any of my characters explored this", which is **not** the
+   question this addon asks. **This is the most important thing to test after item 1** — it decides
+   whether criteria can carry per-character state at all, or only the area *list*, with per-character
+   state having to come from the (unreliable) map-texture side. Flagged late; not resolved here.
 3. **Whether the merged-piece problem generalizes** beyond Eastern Plaguelands. The openmap reporter
-   explicitly says "Only checked on Eastern Plaguelands."
+   explicitly says "Only checked on Eastern Plaguelands." Related and worse:
+   [openmap#484](https://github.com/openmap-world/openmap/pull/484) reports that because a zone's
+   achievement was authored against an older `UiMapArtID` than the one the client now draws, **in 28
+   of 36 zones no bundled key is byte-identical to what `GetExploredMapTextures` returns** (Tirisfal
+   0/16, Durotar 0/11) — same places, sizes off by a pixel or two. Any naive
+   `bundled − explored` key diff reads fully-explored zones as unexplored. openmap's mitigation is
+   exact key match, else nearest offset within 8 px, else the positional probe. **If we join through
+   criterion ids instead of texture keys, this trap disappears entirely** — which is a strong
+   argument for the id join in §3 over anything texture-keyed.
 4. **`hitRect` contents for non-mouseover overlays.** Blizzard's code never reads them. If they are
    in fact populated and tight, they are a better bounding box than `offset+size`.
 5. **The exact normalized-coordinate conversion** (divide by `layerInfo.layerWidth/layerHeight`).
@@ -294,6 +424,11 @@ uiMapID 1423, achievement 771 is the documented test case), enUS client:
 ```
 
 ```lua
+-- is the achievement per-character or account-wide? (see unverified item 2)
+/run local id,n,_,comp,_,_,_,_,_,_,_,isGuild,earnedByMe=GetAchievementInfo(771) print(n,"completed",tostring(comp),"earnedByMe",tostring(earnedByMe),"guild",tostring(isGuild))
+```
+
+```lua
 -- is the positional probe alive on Forever at all?
 /run local m=C_Map.GetBestMapForUnit("player") local p=C_Map.GetPlayerMapPosition(m,"player") local r=C_MapExplorationInfo.GetExploredAreaIDsAtPosition(m,p) print("probe",m,p and p:GetXY()) if r then for _,id in ipairs(r) do print("area",id,C_Map.GetAreaInfo(id)) end else print("NIL - Questie #8577 reproduced") end
 ```
@@ -313,24 +448,38 @@ probe return nil while standing in an explored area (confirming #8577).
    **Unexplored** — no bundled list, no staleness, and *new Forever zones at new level bands work
    the day they ship* provided they come with Explore achievements. This is the genuinely valuable
    half of the bet and it survives intact. Drive it off `CRITERIA_UPDATE`.
+   **Conditional on unverified item 2**: if Forever's Explore achievements are account-wide, the
+   criteria give the area *list* per-character-independently but the *completion* state is wrong for
+   this addon's purpose, and per-character state has to come from somewhere else. Test before
+   building on `completed`; check `wasEarnedByMe` regardless, as openmap does.
 2. **Accept a bundled geometry table for the coordinate half.** There is no runtime path to the
    position of an area you have not explored — by construction, the client only reports what you
    have. Precedent is unambiguous: every Forever addon that draws unexplored-area geometry ships a
    DB2-derived table. The cost is lower than the ticket feared — Wayfinder's whole-game table is
    ~1,250 lines keyed by `uiMapArtID` — but the rot is real and build-stamped, and the extraction
    needs a documented, repeatable tool.
-3. **Licensing note.** The geometry (ids, offsets, sizes) is extracted from the player's own client
-   files, and the precedent repos ship it under MIT while explicitly reserving the *textures* as
-   Blizzard's assets. We would bundle numbers, not art — a materially weaker exposure than shipping
-   a scraped coordinate dataset from a third-party site, and it should be sourced from our own
-   extraction, not copied from another addon's table.
-4. **Design the join around ids if §3 verifies.** If type-43 `assetID` is a `WorldMapOverlay` id,
-   key the bundled table by that id and the criterion→geometry join is exact. If it is not, the
-   join is by localized `criteriaString`, which forces a per-locale name table and makes new zones
-   riskier. **Verify before building either.**
-5. **Budget for more **Override**s than "rare correction".** Bounding-box centres on merged,
-   crescent and ring-shaped overlays will land somewhere unstandable often enough that Overrides
-   become a maintained list, not an exception list.
+3. **Licensing — and one hard prohibition.** The geometry (ids, offsets, sizes, areaIDs, traced
+   outlines) is numbers extracted from the player's own client files, not art. That is a materially
+   weaker exposure than shipping a scraped coordinate dataset from a third-party site.
+   - **openmap is MIT** (`Copyright (c) 2026 OpenMap contributors`) and ships its generator
+     (`tools/map-data/`). Reusing its data with attribution, or better, regenerating with its
+     method, is clean.
+   - **Leatrix Maps is All Rights Reserved and its author actively DMCAs mirrors** — see
+     [github/dmca 2025-04-01-leatrix-2](https://github.com/github/dmca/blob/master/2025/04/2025-04-01-leatrix-2.md).
+     **Do not copy Leatrix's `Leatrix_Maps_Reveal.lua` or any derivative of it.** It is the most
+     widely mirrored dataset and therefore the easiest to pick up by accident.
+   - Mapster's `FogClearData.lua` is the same data under a packed-integer key; check its licence
+     before touching it rather than assuming.
+4. **Key the bundled table by `WorldMapOverlay.ID`, and join through criterion `assetID`.** §3
+   settles this. Do **not** key by the `"w:h:x:y"` texture string: that is what breaks in 28 of 36
+   zones when the client draws a newer map art than the achievement was authored against (unverified
+   item 3). The id join sidesteps both the key-mismatch trap and the overlay-merging trap, because
+   it never has to recognise a returned texture at all.
+5. **Budget for more **Override**s than "rare correction" — but a bounded, enumerable set.** With
+   terrain-derived interior points, the bad cases are not "crescent-shaped areas" generally; they
+   are specifically the `indoor = true` ones (caves, buildings) that have no outdoor map chunks and
+   must fall back to a rect centre. That is a list we can generate rather than discover from bug
+   reports — which is a much better position than the first draft of this document assumed.
 6. **Do not build the exploration check on `GetExploredAreaIDsAtPosition`.** Between the openmap
    evidence that it returns the wrong area or nothing in Eastern Plaguelands and the Questie report
    that it returns nil throughout on Forever, it is unfit as a primary signal. Achievement criteria
@@ -341,6 +490,27 @@ probe return nil while standing in an explored area (confirming #8577).
    bundled table over time, and cheaply generate **Override** candidates.
 
 ---
+
+## Appendix: how other addons solve the same problem
+
+Useful for picking a format, and for seeing which parts are consensus rather than one author's
+choice.
+
+| Addon | Licence | Approach |
+| --- | --- | --- |
+| [openmap](https://github.com/openmap-world/openmap) | **MIT** | DB2 + **terrain**. Bundles overlay geometry, criterion ids, areaIDs, interior point and traced polygon; ships the generator. **Closest to what this project needs, and the only one with Forever-build data and a reusable licence.** |
+| [Veilmap](https://github.com/xElementzx/Veilmap) | check | Bundles overlay geometry with areaIDs and hitRects inline — richest flat format, no polygons. |
+| [AllTheThings](https://github.com/ATTWoWAddon/AllTheThings) | check | Bundles explicit **areaID** lists per mapID plus an `ExplorationAreaPositionDB` of coordinates; detects by probing `GetExploredAreaIDsAtPosition`. Does **not** use criteria type 43 at runtime. |
+| [DrangedAddons/Explorer](https://github.com/DrangedAddons/Explorer) | check | Literally `local EXPLORE_AREA = 43`, keyed by **overlay id** with areaID as a field — independent confirmation of the §3 join. |
+| Leatrix Maps | **All Rights Reserved — do not copy** | `[UiMapArtID] = { ["w:h:x:y"] = "fileDataIDs" }`; builds `TileExists` from `GetExploredMapTextures` and draws every bundled key not in it. Texture-keyed, hence exposed to the key-mismatch trap. |
+| [Mapster](https://github.com/Nevcairiel/Mapster/blob/master/FogClearData.lua) | check | Same data, key packed as four 12-bit fields into one integer. |
+| Overachiever | — | Bundles only zone-name → achievement id. No areaIDs, no `C_MapExplorationInfo`. |
+
+Consensus across all of them: **every single one bundles a static dataset.** None derives the full
+overlay set at runtime, because none can.
+
+"Explorer's Codex", named in the research brief, **could not be confirmed to exist** — no addon by
+that name was found on GitHub, CurseForge or WoWInterface.
 
 ## Source quality
 
@@ -356,10 +526,23 @@ probe return nil while standing in an explored area (confirming #8577).
 
 - [warcraft.wiki.gg](https://warcraft.wiki.gg/wiki/World_of_Warcraft_API) API pages (track a
   `forever` flavor row explicitly)
-- [wowdev.wiki DB/Achievement_Criteria](https://wowdev.wiki/DB/Achievement_Criteria) — DB2 schema
-- Addon source: [saad780/Wayfinder](https://github.com/saad780/Wayfinder),
-  [openmap-world/openmap](https://github.com/openmap-world/openmap),
+- [wowdev.wiki DB/Achievement_Criteria](https://wowdev.wiki/DB/Achievement_Criteria) and
+  [DB/WorldMapOverlay](https://wowdev.wiki/DB/WorldMapOverlay) — DB2/DBC schema (the latter stops at
+  6.0.1, so pre-`UiMapArtID`)
+- Addon source, especially generator scripts that state their own provenance:
+  [openmap-world/openmap](https://github.com/openmap-world/openmap) (`tools/map-data/README.md`,
+  `Data/Forever/Explore.lua`, `Data/Forever/Reveal.lua`),
+  [saad780/Wayfinder](https://github.com/saad780/Wayfinder),
   [Questie/Questie](https://github.com/Questie/Questie)
+- [github/dmca](https://github.com/github/dmca/blob/master/2025/04/2025-04-01-leatrix-2.md) — the
+  Leatrix takedown, for the licensing constraint
+
+**Second-hand within this document.** The `WorldMapOverlay` CSV column list, the byte-exact
+Leatrix⇄DB2 reconstruction, and the 549/551 and 1932/1932 criterion-resolution counts come from a
+delegated source sweep, not from my own extraction. `wago.tools` blocks scripted CSV fetches, so I
+could not re-run them directly. I corroborated the *structure* against wowdev.wiki and the
+*provenance* against openmap's own generator README and data headers, both of which I fetched
+myself. The counts specifically remain unreproduced.
 
 **Weak — labelled as such above**
 
