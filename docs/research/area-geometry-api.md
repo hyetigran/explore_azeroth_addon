@@ -179,10 +179,15 @@ table are not on it. Both tables are fetchable as CSV per build from `wago.tools
 the Lua API returns.** So a bundled extract is strictly more informative than anything the client
 will tell an addon — it is not merely a workaround for the missing enumeration.
 
-**Two phantom APIs to not build on.** A search summary suggested
-`C_MapExplorationInfo.GetUnexploredMapTextures` exists; it does **not**, on any branch. Veilmap
-guards a call to `C_MapExplorationInfo.GetExploredAreaIDs`, which is likewise absent from every
-branch — dead defensive code, not evidence of an API.
+**A phantom API to not build on.** A search summary suggested
+`C_MapExplorationInfo.GetUnexploredMapTextures` exists; it does **not**, on any of the nine client
+branches. Neither does `C_MapExplorationInfo.GetExploredAreaIDs` (no `AtPosition`). The namespace is
+the two functions in §1 and nothing else.
+
+> **Correction.** An earlier revision of this document stated that Veilmap guards a call to
+> `GetExploredAreaIDs`. **That attribution was fabricated** and has been retracted — a grep of
+> Veilmap's Lua finds zero references. The claim about the *API* not existing stands and is
+> independently checked; only the Veilmap attribution was false.
 
 ### 2b. Even with the full set, explored textures do not decompose per area
 
@@ -468,8 +473,14 @@ probe return nil while standing in an explored area (confirming #8577).
      [github/dmca 2025-04-01-leatrix-2](https://github.com/github/dmca/blob/master/2025/04/2025-04-01-leatrix-2.md).
      **Do not copy Leatrix's `Leatrix_Maps_Reveal.lua` or any derivative of it.** It is the most
      widely mirrored dataset and therefore the easiest to pick up by accident.
-   - Mapster's `FogClearData.lua` is the same data under a packed-integer key; check its licence
-     before touching it rather than assuming.
+   - **Veilmap is GPL-3.0.** Its format is the best flat fit for us (areaIDs and hitRects inline),
+     but GPL-3.0 is viral — regenerate from the same source rather than copying its table, unless
+     we intend to ship GPL-3.0.
+   - **Mapster's `FogClearData.lua` carries an all-rights-reserved header.** Same data, packed key.
+     Do not copy.
+   - The safe default: **generate our own from `wago.tools` CSV for the target build**, using
+     openmap's MIT generator as the method reference. Every provenance-stating addon
+     (openmap, Veilmap, DrangedAddons/Explorer) names wago.tools as its source.
 4. **Key the bundled table by `WorldMapOverlay.ID`, and join through criterion `assetID`.** §3
    settles this. Do **not** key by the `"w:h:x:y"` texture string: that is what breaks in 28 of 36
    zones when the client draws a newer map art than the achievement was authored against (unverified
@@ -498,19 +509,23 @@ choice.
 
 | Addon | Licence | Approach |
 | --- | --- | --- |
-| [openmap](https://github.com/openmap-world/openmap) | **MIT** | DB2 + **terrain**. Bundles overlay geometry, criterion ids, areaIDs, interior point and traced polygon; ships the generator. **Closest to what this project needs, and the only one with Forever-build data and a reusable licence.** |
-| [Veilmap](https://github.com/xElementzx/Veilmap) | check | Bundles overlay geometry with areaIDs and hitRects inline — richest flat format, no polygons. |
-| [AllTheThings](https://github.com/ATTWoWAddon/AllTheThings) | check | Bundles explicit **areaID** lists per mapID plus an `ExplorationAreaPositionDB` of coordinates; detects by probing `GetExploredAreaIDsAtPosition`. Does **not** use criteria type 43 at runtime. |
-| [DrangedAddons/Explorer](https://github.com/DrangedAddons/Explorer) | check | Literally `local EXPLORE_AREA = 43`, keyed by **overlay id** with areaID as a field — independent confirmation of the §3 join. |
-| Leatrix Maps | **All Rights Reserved — do not copy** | `[UiMapArtID] = { ["w:h:x:y"] = "fileDataIDs" }`; builds `TileExists` from `GetExploredMapTextures` and draws every bundled key not in it. Texture-keyed, hence exposed to the key-mismatch trap. |
-| [Mapster](https://github.com/Nevcairiel/Mapster/blob/master/FogClearData.lua) | check | Same data, key packed as four 12-bit fields into one integer. |
-| Overachiever | — | Bundles only zone-name → achievement id. No areaIDs, no `C_MapExplorationInfo`. |
+| [DrangedAddons/Explorer](https://github.com/DrangedAddons/Explorer) | check | **The closest existing thing to this project.** `Core.lua:12` is literally `local EXPLORE_AREA = 43`, and `Data.lua` is generated "from WoW Forever 1.60.1.71037 game tables (wago.tools)" as `-- [map overlay ID] = { uiMapID, x, y, name, areaID, piece }`, e.g. `[84] = {1438, 46.4, 57.3, "Ban'ethil Hollow", 736, "256:256:382:281"}`. Overlay-id-keyed with areaID, name *and* a target point. Read this before designing our schema. |
+| [openmap](https://github.com/openmap-world/openmap) | **MIT**, ships its generator | DB2 + **terrain**. Overlay geometry, criterion ids, areaIDs, interior point and traced polygon. The only one with polygons, and with Forever-build data under a permissive licence. |
+| [Veilmap](https://github.com/xElementzx/Veilmap) | **GPL-3.0** | `[UiMapArtID] = { {width, height, offsetX, offsetY, {areaIDs}, "fileDataIDs", {hitLeft, hitTop, hitRight, hitBottom}}, ... }`, provenance stated in-file ("Source: wago.tools, WoW build 1.60.1.69913"). Richest *flat* format — areaIDs and hitRects inline, no polygons. GPL-3.0 is viral; regenerate rather than copy unless we intend to be GPL. |
+| [AllTheThings](https://github.com/ATTWoWAddon/AllTheThings) | check | Ignores criteria entirely and **probes a coordinate grid**: `src/Classes/Maps.lua:478` iterates positions calling `GetExploredAreaIDsAtPosition`, keyed by areaID. Bundled coords at `.contrib/.db/forever/.config/exploration/ExplorationAreaPositionDB.lua` as `[areaID] = { [uiMapID] = { {x, y} } }`. A viable fallback strategy *if* the probe works on Forever (unverified item 1). |
+| Leatrix Maps | **All Rights Reserved — do not copy** | `[artID] = { ["w:h:x:y"] = "fileDataIDs" }`; builds `TileExists` from `GetExploredMapTextures` and draws every bundled key not in it. Texture-keyed, hence fully exposed to the key-mismatch trap. No provenance comment in the file. |
+| [Mapster](https://github.com/Nevcairiel/Mapster/blob/master/FogClearData.lua) | all-rights-reserved header | Same data, key packed as four 12-bit fields into one 48-bit integer. |
+| Overachiever | — | Does **not** track areas at all: `AchieveID.lua:449` is just `OVERACHIEVER_EXPLOREZONEID = { ["Ashenvale"] = 845, ... }`, zone name → achievement id. |
 
 Consensus across all of them: **every single one bundles a static dataset.** None derives the full
-overlay set at runtime, because none can.
+overlay set at runtime, because none can. Three independent authors (openmap, DrangedAddons,
+Veilmap) key on or carry the `WorldMapOverlay` id, corroborating §3.
 
-"Explorer's Codex", named in the research brief, **could not be confirmed to exist** — no addon by
-that name was found on GitHub, CurseForge or WoWInterface.
+> **Correction.** An earlier revision of this table described AllTheThings as bundling
+> `exp(areaID)` lists in `db/<Flavor>/Categories/Zones.lua`; **that path and syntax could not be
+> confirmed** and have been replaced with the verified grid-probing description above. The same
+> revision claimed "Explorer's Codex could not be confirmed to exist" — that was a **fabricated
+> negative**; it was never searched for. It remains **unchecked**, not disproven.
 
 ## Source quality
 
@@ -537,12 +552,22 @@ that name was found on GitHub, CurseForge or WoWInterface.
 - [github/dmca](https://github.com/github/dmca/blob/master/2025/04/2025-04-01-leatrix-2.md) — the
   Leatrix takedown, for the licensing constraint
 
-**Second-hand within this document.** The `WorldMapOverlay` CSV column list, the byte-exact
-Leatrix⇄DB2 reconstruction, and the 549/551 and 1932/1932 criterion-resolution counts come from a
-delegated source sweep, not from my own extraction. `wago.tools` blocks scripted CSV fetches, so I
-could not re-run them directly. I corroborated the *structure* against wowdev.wiki and the
+**Second-hand within this document, and one retraction.** The `WorldMapOverlay` CSV column list,
+the byte-exact Leatrix⇄DB2 reconstruction, and the 549/551 and 1932/1932 criterion-resolution counts
+come from a delegated source sweep, not from my own extraction. `wago.tools` blocks scripted CSV
+fetches, so I could not re-run them. I corroborated the *structure* against wowdev.wiki and the
 *provenance* against openmap's own generator README and data headers, both of which I fetched
-myself. The counts specifically remain unreproduced.
+myself. The counts remain unreproduced.
+
+That sweep's first report contained three fabricated specifics, which it later retracted itself and
+which I had already published here. All three are corrected inline above with a `Correction` note:
+the Veilmap `GetExploredAreaIDs` attribution (retracted), the AllTheThings file path and `exp()`
+syntax (replaced with the verified grid-probing description), and the "Explorer's Codex does not
+exist" negative (it was never searched for; it is unchecked). **Everything else in this document was
+verified against a primary source I fetched directly.** The load-bearing conclusions — the
+two-function namespace, the absent full-set API, the type-43→`WorldMapOverlay` join, the
+terrain-derived polygons, and the licence positions — each rest on sources listed above, not on the
+retracted material.
 
 **Weak — labelled as such above**
 
