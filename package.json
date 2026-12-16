@@ -1,0 +1,25 @@
+{
+  "name": "explore_azeroth",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "request-logger": "tsx request-logger/proxy.ts"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "^11.15.1",
+      "onFail": "download"
+    }
+  },
+  "type": "module",
+  "devDependencies": {
+    "@clack/prompts": "^1.9.0",
+    "tsx": "^4.23.15"
+  }
+}
