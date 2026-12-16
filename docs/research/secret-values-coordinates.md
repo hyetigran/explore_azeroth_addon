@@ -51,6 +51,10 @@ Across the **entire** `MapDocumentation.lua` for `forever`, `SecretArguments` ap
 appear **zero** times. The same is true of `MapExplorationDocumentation.lua`,
 `MapConstantsDocumentation.lua`, `TaxiMapDocumentation.lua` and `AdventureMapDocumentation.lua`.
 
+Stronger still: **`MapDocumentation.lua` is byte-identical between the `forever` branch (1.60.1,
+build 71427) and the `live` mainline branch (12.1.7, build 71423).** Forever's map API is not a
+cut-down or differently-restricted variant — it is literally the same declaration file as retail.
+
 That absence is meaningful rather than an artefact of Forever's doc generator not emitting the
 field: in the same branch, `UnitDocumentation.lua` uses `SecretReturns` 15 times and
 `ConditionalSecret` 4 times — e.g. `UnitHealth` is declared with `SecretReturns = true`
@@ -121,6 +125,13 @@ Forever does define a precondition called `RequiresPlayerPositionAccess`:
 (`FailureMode = "ReturnNothing"` —
 [`UnitPredicatesDocumentation.lua`](https://github.com/Gethe/wow-ui-source/blob/forever/Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitPredicatesDocumentation.lua).)
 
+Blizzard described its effect in a blue post (Midnight 12.2.0 PTR Changes 1, build 71269,
+2026-12-03, quoted on
+[Patch 12.2.0/API changes](https://warcraft.wiki.gg/wiki/Patch_12.2.0/API_changes)):
+
+> C_Navigation.GetDistance now returns no values when player position access is restricted, such
+> as in instanced maps.
+
 So the engine *does* have a notion of position access being restricted. But at build 71427 it
 guards exactly **one** function in the whole API: `C_Navigation.GetDistance`
 ([`InGameNavigationDocumentation.lua` L13](https://github.com/Gethe/wow-ui-source/blob/forever/Interface/AddOns/Blizzard_APIDocumentationGenerated/InGameNavigationDocumentation.lua)) —
@@ -136,6 +147,28 @@ restricted maps exists and is wired up; Blizzard has simply not pointed it at `C
 said explicitly that they "will be evaluating every single API throughout Alpha & Beta and making
 adjustments". Treat non-secret coordinates as a *current* fact, re-checkable each patch, not a
 guarantee.
+
+**Pin expectations to the build number, not the interface version.** `RequiresPlayerPositionAccess`
+did **not** ship with Forever at launch — git history of `InGameNavigationDocumentation.lua` shows it
+absent at build 70790 (2026-11-04, launch day) and **added in 1.60.1 build 71309 on 2026-12-05**.
+Since 1.60.1 spans builds 70707 through 71427+, "Interface 16001 / client 1.60.1" does not tell you
+whether a given client has it. Restriction machinery is arriving mid-patch, so version-gating on
+the interface number is not sufficient.
+
+### One position API in Forever genuinely *is* secret
+
+Worth knowing so it is not reached for by mistake: **`C_Unit.ClosestUnitPosition` is declared
+`SecretReturns = true`** — unconditionally secret — in both the `forever` and `live` branches.
+`UnitPosition` carries only `SecretArguments`, like the `C_Map` functions.
+
+The pattern is consistent with everything else above: *your own* map position is readable; APIs
+that would let an addon locate *other units* in space are locked down. Nothing the addon needs
+falls on the wrong side of that line — exploration is about where the player is standing.
+
+Also note there is **no way to pre-test position access**. `C_Secrets` exists in Forever (namespace
+`C_Secrets`, system `SecretUtil`, 27 functions) and Forever's own UI calls into it, but it contains
+no `CanAccessPlayerPosition`-style query. If a future patch does gate `C_Map`, the only detection
+is to call and check the result.
 
 Related, for completeness: an addon can ask whether map restrictions are active at all, via
 `C_RestrictedActions.IsAddOnRestrictionActive(Enum.AddOnRestrictionType.Map)` — the enum has
@@ -200,16 +233,20 @@ telemetry is not.**
 1. **No in-game confirmation.** Everything above is read off Blizzard's published API description
    and interface source, not observed in a running 1.60.1 client. The docs are generated from the
    engine, so the risk is low, but it is not zero — flag this as doc-derived.
-2. **Build drift.** Findings are pinned to `1.60.1 (71427)` (2026-12-14). The wiki notes a
-   `forever` branch at 1.60.2, and that `Minimap:UpdateMouseoverAtPoint` becomes a no-op and is
-   removed in 1.60.2 — so the minimap surface *is* moving. Re-run the grep each patch.
-3. **Secret Anchors interaction is untested.** If the addon ever passes a secret into one of its
+2. **Build drift, and it is demonstrably live.** Findings are pinned to `1.60.1 (71427)`
+   (2026-12-14). Restriction tags are landing *within* 1.60.1 — `RequiresPlayerPositionAccess`
+   appeared at build 71309, five weeks after launch. `Minimap:UpdateMouseoverAtPoint` becomes a
+   no-op and is removed in 1.60.2. Re-run the grep each patch; do not treat this as settled.
+3. **Whether `addonMapRestrictionsForced 1` also flips position access off** is unverified. The
+   predicate is named for *position access* while the CVar is described in terms of *map type*, and
+   no source explicitly links the two. Test empirically (see snippet).
+4. **Which specific maps are "addon-restricted"** is not exposed in the interface source — Blizzard
+   gives "dungeon or raid" as examples only. Whether Forever battlegrounds and arenas count could
+   not be confirmed; `C_RestrictedActions.IsAddOnRestrictionActive` is the only reliable test.
+5. **Secret Anchors interaction is untested.** If the addon ever passes a secret into one of its
    own pin frames (it should not need to), that frame's position APIs become inaccessible and the
    state propagates down the anchor chain. Not expected to arise, but not proven not to.
-4. **In-instance behaviour of the *new* restriction path** — whether being on an addon-restricted
-   map ever makes `C_Map` return nothing in a way distinct from the old 7.1.0 nil — is unverified.
-   Since the addon does not operate in instances, this is low-priority.
-5. **Minimap Trail drawing itself is a separate open question.** This research establishes that
+6. **Minimap Trail drawing itself is a separate open question.** This research establishes that
    the *numbers* are available; whether Forever still offers a usable mechanism for drawing a
    dotted line on the minimap (texture children, rotation handling, and the note that minimap
    rotation values are blocked during encounters) was not settled here and should be its own
@@ -243,6 +280,23 @@ print("EA: map restrictions active?",
 Expected on a passing result: both `issecretvalue` calls print `false`, `type` prints `number`,
 `arithmetic ok?` prints `true`, and the coordinates match the built-in readout
 (`/console minimapShowPlayerCoords 1`).
+
+**Then force the restricted-map state and run it again.** Forever ships the simulation CVar, so
+this can be tested without zoning anywhere:
+
+```
+/console addonMapRestrictionsForced 1
+```
+
+Confirmed present in Forever's CVar table with the description *"If set, APIs guarded by current
+map type will be restricted, or may return secrets"* (default `0`, not persisted across restarts) —
+[Ketho/BlizzardInterfaceResources, `forever` branch](https://github.com/Ketho/BlizzardInterfaceResources/blob/forever/Resources/CVars.lua).
+Siblings `addonCombatRestrictionsForced`, `addonEncounterRestrictionsForced`,
+`addonChallengeModeRestrictionsForced`, `addonChatRestrictionsForced` and
+`addonPvPMatchRestrictionsForced` are all present too.
+
+If coordinates stay readable with that CVar set, the answer holds even under map restrictions,
+which would close out the single largest residual risk in this document.
 
 ## Source trust notes
 
