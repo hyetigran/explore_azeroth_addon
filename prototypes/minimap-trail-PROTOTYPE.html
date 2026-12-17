@@ -1,0 +1,541 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>PROTOTYPE — minimap Trail (issue #9)</title>
+<!--
+  THROWAWAY PROTOTYPE for wayfinder ticket #9: "Can a dotted Trail be drawn on the minimap?"
+  Three radically different variants of Explore Mode's minimap Trail, switchable via ?variant=
+  and the floating bottom bar:
+    A  dotted trail  — the literal ask: even dots along the whole multi-stop path
+    B  next-leg chevrons — only the current leg, as direction chevrons; later stops ride the rim
+    C  ordered pins  — the ticket's stated fallback: numbered pins, no connecting line
+  This simulates the GEOMETRY and the READ. It cannot answer what the WoW client permits or what
+  it costs per frame -- that is the in-game Lua probe. Yard-per-zoom table is HereBeDragons' (BSD).
+  Not production. Delete me.
+-->
+<style>
+  :root {
+    --bg: #11131a; --panel: #1a1d27; --ink: #e6e8f0; --dim: #8c93a8; --line: #2b3040;
+    --accent: #f0c674; --accent2: #7fb3d5;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 20px 20px 92px;
+  }
+  h1 { font-size: 15px; margin: 0 0 2px; letter-spacing: .04em; }
+  .sub { color: var(--dim); margin: 0 0 18px; }
+  .stage { display: flex; gap: 20px; flex-wrap: wrap; align-items: flex-start; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+  .card h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .1em; color: var(--dim); margin: 0 0 10px; font-weight: 600; }
+  canvas { display: block; }
+  #state { min-width: 290px; }
+  #state table { border-collapse: collapse; width: 100%; }
+  #state td { padding: 2px 0; vertical-align: top; }
+  #state td:first-child { color: var(--dim); padding-right: 12px; white-space: nowrap; }
+  #state td:last-child { text-align: right; }
+  .warn { color: #e07b7b; }
+  .ok { color: #8ac48a; }
+  .hint { color: var(--dim); max-width: 420px; }
+  .hint kbd { background: #262a38; border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; }
+  #bar {
+    position: fixed; left: 50%; transform: translateX(-50%); bottom: 14px; z-index: 10;
+    display: flex; gap: 14px; align-items: center; flex-wrap: wrap; justify-content: center;
+    background: #1a1d27ee; border: 1px solid var(--line); border-radius: 10px;
+    padding: 10px 14px; backdrop-filter: blur(6px); max-width: calc(100vw - 28px);
+  }
+  #bar .group { display: flex; gap: 6px; align-items: center; }
+  #bar .sep { width: 1px; align-self: stretch; background: var(--line); }
+  button {
+    font: inherit; color: var(--ink); background: #232736; border: 1px solid var(--line);
+    border-radius: 6px; padding: 4px 10px; cursor: pointer;
+  }
+  button:hover { border-color: #3d4458; }
+  button[aria-pressed="true"] { background: var(--accent); color: #1a1507; border-color: var(--accent); font-weight: 600; }
+  label { color: var(--dim); display: flex; gap: 6px; align-items: center; }
+  input[type=range] { width: 94px; accent-color: var(--accent); }
+  select { font: inherit; background: #232736; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
+</style>
+
+<h1>PROTOTYPE — Explore Mode minimap <em>Trail</em></h1>
+<p class="sub">wayfinder ticket #9 · three variants · throwaway</p>
+
+<div class="stage">
+  <div class="card">
+    <h2>Minimap <span id="variantName" style="color:var(--accent)"></span></h2>
+    <canvas id="mini" width="300" height="300"></canvas>
+  </div>
+
+  <div class="card">
+    <h2>Ground truth (not shipped — shows what is offscreen)</h2>
+    <canvas id="world" width="340" height="340"></canvas>
+  </div>
+
+  <div class="card" id="state">
+    <h2>State</h2>
+    <table id="stateTable"></table>
+    <p class="hint" style="margin:14px 0 0">
+      <kbd>&uarr;</kbd>/<kbd>&darr;</kbd> walk &middot; <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> turn &middot;
+      <kbd>space</kbd> autowalk. Autowalk follows the Trail; <b>Stray</b> shoves you off it.
+    </p>
+  </div>
+</div>
+
+<div id="bar">
+  <div class="group">
+    <span style="color:var(--dim)">variant</span>
+    <button data-variant="A" id="btnA">A dots</button>
+    <button data-variant="B" id="btnB">B chevrons</button>
+    <button data-variant="C" id="btnC">C pins only</button>
+  </div>
+  <div class="sep"></div>
+  <div class="group">
+    <button id="btnRotate">rotate minimap</button>
+    <button id="btnAuto">autowalk</button>
+    <button id="btnStray">stray</button>
+    <button id="btnReset">reset</button>
+  </div>
+  <div class="sep"></div>
+  <div class="group">
+    <label>zoom <select id="zoom"></select></label>
+    <label>spacing <input type="range" id="spacing" min="8" max="60" step="2"> <span id="spacingV"></span>y</label>
+    <label>route &times;<select id="stress"><option>1</option><option>4</option><option>8</option></select></label>
+  </div>
+</div>
+
+<script>
+// ---------------------------------------------------------------------------
+// World model. Yards, x east, y north. A zone is ~2000 yards across, so a
+// 4-stop Trail spanning ~1200 yards is mostly offscreen at any real zoom --
+// which is the case the ticket actually cares about.
+// ---------------------------------------------------------------------------
+const BASE_STOPS = [
+  { name: "Thunder Falls",   x:  180, y:  120 },
+  { name: "Ridgepoint",      x:  520, y:  430 },
+  { name: "Hollowmere",      x:  300, y:  820 },
+  { name: "Greywatch Spire", x:  860, y: 1080 },
+];
+// Bends between stops: a real route follows ground, it does not fly straight.
+const BASE_PATH = [
+  [  60,   40], [ 180,  120],
+  [ 300,  190], [ 420,  250], [ 500,  340], [ 520,  430],
+  [ 470,  560], [ 380,  650], [ 300,  730], [ 300,  820],
+  [ 400,  900], [ 560,  940], [ 700,  990], [ 860, 1080],
+];
+
+// HereBeDragons' minimap view table (BSD). Diameters in yards, outdoor.
+const ZOOM_DIAMETERS = [466 + 2/3, 400, 333 + 1/3, 266 + 2/3, 200, 133 + 1/3];
+
+const MINI_R = 140;        // minimap radius in px
+const BLIP_GUARD = 7;      // px around the tracking blip kept clear (Routes hit this too)
+const STOP_REACHED = 18;   // yards
+
+const state = {
+  variant: "A",
+  rotate: false,
+  auto: true,
+  zoom: 2,
+  spacing: 20,
+  stress: 1,
+  px: 60, py: 40,          // player world position
+  heading: 0,              // radians, 0 = north, clockwise
+  legIndex: 0,             // autowalk progress along the path
+  t: 0,
+  keys: new Set(),
+  frameMs: 0,
+};
+
+let STOPS = [], PATH = [];
+function buildRoute() {
+  STOPS = []; PATH = [];
+  // "stress" repeats the route, offset, to see what a long multi-stop Trail costs.
+  for (let rep = 0; rep < state.stress; rep++) {
+    const dx = rep * 140, dy = rep * 90;
+    BASE_STOPS.forEach((s, i) => STOPS.push({ name: s.name + (rep ? " " + (rep + 1) : ""), x: s.x + dx, y: s.y + dy, done: false }));
+    BASE_PATH.forEach(p => PATH.push([p[0] + dx, p[1] + dy]));
+  }
+}
+
+// --- geometry ---------------------------------------------------------------
+const viewRadius = () => ZOOM_DIAMETERS[state.zoom] / 2;
+const yardsToPx = () => MINI_R / viewRadius();
+
+function worldToMini(wx, wy) {
+  let dx = wx - state.px, dy = wy - state.py;
+  if (state.rotate) {
+    // Heading up: rotate the world by -heading.
+    const c = Math.cos(state.heading), s = Math.sin(state.heading);
+    const rx = dx * c - dy * s, ry = dx * s + dy * c;
+    dx = rx; dy = ry;
+  }
+  const k = yardsToPx();
+  return { x: dx * k, y: -dy * k, dist: Math.hypot(wx - state.px, wy - state.py) };
+}
+
+// Walk the polyline placing a point every `spacing` yards. This is the whole
+// trick: a dotted Trail is a point set, so clipping it to the circle is one
+// distance test per dot -- no line/mask problem at all.
+function dotsAlongPath(from, to, spacing) {
+  const out = [];
+  let carry = 0;
+  const stop = Math.min(to === undefined ? PATH.length - 1 : to, PATH.length - 1);
+  for (let i = from; i < stop; i++) {
+    const [ax, ay] = PATH[i], [bx, by] = PATH[i + 1];
+    const segLen = Math.hypot(bx - ax, by - ay);
+    let d = carry;
+    while (d < segLen) {
+      const f = d / segLen;
+      out.push({ x: ax + (bx - ax) * f, y: ay + (by - ay) * f, heading: Math.atan2(bx - ax, by - ay) });
+      d += spacing;
+    }
+    carry = d - segLen;
+  }
+  return out;
+}
+
+function nextStop() { return STOPS.find(s => !s.done) || null; }
+function nextStopIndex() { return STOPS.findIndex(s => !s.done); }
+
+// Index of the path vertex closest to the player, so variant B can draw "the leg I am on".
+function pathIndexNearest(wx, wy) {
+  let best = 0, bestD = Infinity;
+  PATH.forEach(([x, y], i) => { const d = Math.hypot(x - wx, y - wy); if (d < bestD) { bestD = d; best = i; } });
+  return best;
+}
+
+function nearestPathIndex() {
+  let best = 0, bestD = Infinity;
+  PATH.forEach(([x, y], i) => { const d = Math.hypot(x - state.px, y - state.py); if (d < bestD) { bestD = d; best = i; } });
+  return best;
+}
+
+// --- drawing ----------------------------------------------------------------
+const mini = document.getElementById("mini"), mctx = mini.getContext("2d");
+const world = document.getElementById("world"), wctx = world.getContext("2d");
+let drawn = 0, culled = 0;
+
+function clipCircle(ctx) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(150, 150, MINI_R, 0, Math.PI * 2);
+  ctx.clip();
+}
+
+function drawMinimapGround() {
+  mctx.clearRect(0, 0, 300, 300);
+  // fake terrain so dot contrast is judged against something, not black
+  clipCircle(mctx);
+  mctx.fillStyle = "#2a3326";
+  mctx.fillRect(0, 0, 300, 300);
+  const k = yardsToPx();
+  mctx.strokeStyle = "#35402f"; mctx.lineWidth = 1;
+  for (let g = -2000; g < 4000; g += 100) {
+    const a = worldToMini(g, -2000), b = worldToMini(g, 4000);
+    mctx.beginPath(); mctx.moveTo(150 + a.x, 150 + a.y); mctx.lineTo(150 + b.x, 150 + b.y); mctx.stroke();
+    const c = worldToMini(-2000, g), d = worldToMini(4000, g);
+    mctx.beginPath(); mctx.moveTo(150 + c.x, 150 + c.y); mctx.lineTo(150 + d.x, 150 + d.y); mctx.stroke();
+  }
+  mctx.restore();
+  mctx.strokeStyle = "#5a6076"; mctx.lineWidth = 3;
+  mctx.beginPath(); mctx.arc(150, 150, MINI_R, 0, Math.PI * 2); mctx.stroke();
+}
+
+function visible(p) {
+  const r = Math.hypot(p.x, p.y);
+  if (r > MINI_R - 4) { culled++; return false; }
+  if (r < BLIP_GUARD) { culled++; return false; }   // never draw over the tracking blip
+  drawn++; return true;
+}
+
+function dot(p, radius, alpha, color) {
+  mctx.globalAlpha = alpha;
+  mctx.fillStyle = color;
+  mctx.beginPath(); mctx.arc(150 + p.x, 150 + p.y, radius, 0, Math.PI * 2); mctx.fill();
+  mctx.globalAlpha = 1;
+}
+
+function stopMarker(p, n, isNext) {
+  mctx.globalAlpha = 1;
+  mctx.fillStyle = isNext ? "#f0c674" : "#55607a";
+  mctx.strokeStyle = "#11131a"; mctx.lineWidth = 2;
+  mctx.beginPath(); mctx.arc(150 + p.x, 150 + p.y, 9, 0, Math.PI * 2); mctx.fill(); mctx.stroke();
+  mctx.fillStyle = isNext ? "#1a1507" : "#c8cde0";
+  mctx.font = "bold 11px ui-monospace, monospace";
+  mctx.textAlign = "center"; mctx.textBaseline = "middle";
+  mctx.fillText(String(n), 150 + p.x, 150 + p.y + 0.5);
+}
+
+// Next stop beyond the view: park an arrow on the rim with the distance.
+function rimIndicator(p, label, color, ring) {
+  const ang = Math.atan2(p.y, p.x);
+  const rx = 150 + Math.cos(ang) * (MINI_R - ring), ry = 150 + Math.sin(ang) * (MINI_R - ring);
+  mctx.save();
+  mctx.translate(rx, ry); mctx.rotate(ang);
+  mctx.fillStyle = color;
+  mctx.beginPath(); mctx.moveTo(8, 0); mctx.lineTo(-6, 6); mctx.lineTo(-6, -6); mctx.closePath(); mctx.fill();
+  mctx.restore();
+  if (label) {
+    const lx = 150 + Math.cos(ang) * (MINI_R - ring - 22), ly = 150 + Math.sin(ang) * (MINI_R - ring - 22);
+    mctx.fillStyle = "#11131acc";
+    mctx.font = "bold 10px ui-monospace, monospace";
+    const w = mctx.measureText(label).width + 8;
+    mctx.fillRect(lx - w / 2, ly - 7, w, 14);
+    mctx.fillStyle = color; mctx.textAlign = "center"; mctx.textBaseline = "middle";
+    mctx.fillText(label, lx, ly);
+  }
+}
+
+function drawPlayer() {
+  mctx.save();
+  mctx.translate(150, 150);
+  if (!state.rotate) mctx.rotate(state.heading);
+  mctx.fillStyle = "#ffffff"; mctx.strokeStyle = "#11131a"; mctx.lineWidth = 1.5;
+  mctx.beginPath(); mctx.moveTo(0, -7); mctx.lineTo(5, 6); mctx.lineTo(0, 3); mctx.lineTo(-5, 6); mctx.closePath();
+  mctx.fill(); mctx.stroke();
+  mctx.restore();
+}
+
+// --- variants ---------------------------------------------------------------
+function variantA() {
+  // Even dots along the WHOLE remaining path, brightest near the player,
+  // marching slowly forward so direction of travel reads without an arrow.
+  // trimmed to the path ahead: the part already walked is noise
+  const pts = dotsAlongPath(nearestPathIndex(), undefined, state.spacing);
+  clipCircle(mctx);
+  pts.forEach((w, i) => {
+    const p = worldToMini(w.x, w.y);
+    if (!visible(p)) return;
+    const fade = 1 - Math.min(1, p.dist / viewRadius()) * 0.55;
+    const pulse = 0.75 + 0.25 * Math.sin((i * 0.7) - state.t * 0.06);
+    dot(p, 2.6, fade * pulse, "#f0c674");
+  });
+  mctx.restore();
+  const ni = nextStopIndex();
+  clipCircle(mctx);
+  STOPS.forEach((s, i) => {
+    if (s.done) return;
+    const p = worldToMini(s.x, s.y);
+    if (Math.hypot(p.x, p.y) <= MINI_R - 10) stopMarker(p, i + 1, i === ni);
+  });
+  mctx.restore();
+  const n = nextStop();
+  if (n) {
+    const p = worldToMini(n.x, n.y);
+    if (Math.hypot(p.x, p.y) > MINI_R - 10) rimIndicator(p, Math.round(p.dist) + "y", "#f0c674", 10);
+  }
+}
+
+function variantB() {
+  // Only the leg being walked, as chevrons pointing the way. Everything later
+  // is a rim tick: the hierarchy is "go this way now", not "here is the plan".
+  const start = nearestPathIndex();
+  const ni = nextStopIndex();
+  const legEnd = STOPS[ni] ? pathIndexNearest(STOPS[ni].x, STOPS[ni].y) + 1 : undefined;
+  const pts = dotsAlongPath(start, legEnd, Math.max(18, state.spacing * 1.4));
+  clipCircle(mctx);
+  pts.forEach((w, i) => {
+    const p = worldToMini(w.x, w.y);
+    if (!visible(p)) return;
+    const fade = Math.max(0.15, 1 - i * 0.07);
+    mctx.save();
+    mctx.translate(150 + p.x, 150 + p.y);
+    mctx.rotate(state.rotate ? w.heading - state.heading : w.heading);
+    mctx.globalAlpha = fade;
+    mctx.strokeStyle = "#7fb3d5"; mctx.lineWidth = 2.2; mctx.lineCap = "round";
+    mctx.beginPath(); mctx.moveTo(-4, 3); mctx.lineTo(0, -3); mctx.lineTo(4, 3); mctx.stroke();
+    mctx.restore();
+    mctx.globalAlpha = 1;
+  });
+  mctx.restore();
+  // later stops ride the rim, nearest-first, so the whole plan is still legible
+  STOPS.forEach((s, i) => {
+    if (s.done) return;
+    const p = worldToMini(s.x, s.y);
+    if (i === ni) {
+      if (Math.hypot(p.x, p.y) > MINI_R - 10) rimIndicator(p, (i + 1) + " · " + Math.round(p.dist) + "y", "#f0c674", 10);
+      else { clipCircle(mctx); stopMarker(p, i + 1, true); mctx.restore(); }
+    } else if (i < ni + 3) {
+      rimIndicator(p, String(i + 1), "#55607a", 2);
+    }
+  });
+}
+
+function variantC() {
+  // The ticket's fallback: ordered pins, no connecting line at all.
+  const ni = nextStopIndex();
+  clipCircle(mctx);
+  STOPS.forEach((s, i) => {
+    if (s.done) return;
+    const p = worldToMini(s.x, s.y);
+    if (Math.hypot(p.x, p.y) > MINI_R - 10) { culled++; return; }
+    drawn++;
+    if (i === ni) {
+      const pulse = 10 + 6 * (0.5 + 0.5 * Math.sin(state.t * 0.08));
+      mctx.globalAlpha = 0.5 - 0.3 * (0.5 + 0.5 * Math.sin(state.t * 0.08));
+      mctx.strokeStyle = "#f0c674"; mctx.lineWidth = 2;
+      mctx.beginPath(); mctx.arc(150 + p.x, 150 + p.y, pulse, 0, Math.PI * 2); mctx.stroke();
+      mctx.globalAlpha = 1;
+    }
+    stopMarker(p, i + 1, i === ni);
+  });
+  mctx.restore();
+  const n = nextStop();
+  if (n) {
+    const p = worldToMini(n.x, n.y);
+    if (Math.hypot(p.x, p.y) > MINI_R - 10) rimIndicator(p, (ni + 1) + " · " + Math.round(p.dist) + "y", "#f0c674", 10);
+  }
+}
+
+// --- ground-truth panel ------------------------------------------------------
+function drawWorld() {
+  wctx.clearRect(0, 0, 340, 340);
+  wctx.fillStyle = "#15181f"; wctx.fillRect(0, 0, 340, 340);
+  const all = PATH.concat(STOPS.map(s => [s.x, s.y]), [[state.px, state.py]]);
+  const xs = all.map(p => p[0]), ys = all.map(p => p[1]);
+  const pad = 140;
+  const minX = Math.min(...xs) - pad, maxX = Math.max(...xs) + pad;
+  const minY = Math.min(...ys) - pad, maxY = Math.max(...ys) + pad;
+  const sc = Math.min(320 / (maxX - minX), 320 / (maxY - minY));
+  const W = (x) => 10 + (x - minX) * sc, H = (y) => 330 - (y - minY) * sc;
+  wctx.strokeStyle = "#3d4458"; wctx.lineWidth = 2;
+  wctx.beginPath(); PATH.forEach(([x, y], i) => i ? wctx.lineTo(W(x), H(y)) : wctx.moveTo(W(x), H(y))); wctx.stroke();
+  STOPS.forEach((s, i) => {
+    wctx.fillStyle = s.done ? "#39404f" : (i === nextStopIndex() ? "#f0c674" : "#7fb3d5");
+    wctx.beginPath(); wctx.arc(W(s.x), H(s.y), 5, 0, Math.PI * 2); wctx.fill();
+  });
+  // the minimap's actual footprint, so "most of the path is offscreen" is visible
+  wctx.strokeStyle = "#f0c67488"; wctx.lineWidth = 1.5;
+  wctx.beginPath(); wctx.arc(W(state.px), H(state.py), viewRadius() * sc, 0, Math.PI * 2); wctx.stroke();
+  wctx.fillStyle = "#fff";
+  wctx.beginPath(); wctx.arc(W(state.px), H(state.py), 3.5, 0, Math.PI * 2); wctx.fill();
+  wctx.fillStyle = "#8c93a8"; wctx.font = "10px ui-monospace, monospace"; wctx.textAlign = "left";
+  wctx.fillText("minimap footprint at zoom " + state.zoom + " (" + Math.round(viewRadius()) + "y radius)", 10, 14);
+}
+
+// --- loop --------------------------------------------------------------------
+function step(dt) {
+  state.t += dt / 16.7;
+  const SPEED = 7 / 1000 * 100;   // ~7 yards/sec run speed, in yards per ms * 100
+  if (state.auto) {
+    // follow the path toward the next stop
+    const n = nextStop();
+    if (n) {
+      let target = null, bestI = nearestPathIndex();
+      target = PATH[Math.min(bestI + 1, PATH.length - 1)];
+      const d = Math.hypot(target[0] - state.px, target[1] - state.py);
+      if (d > 1) {
+        state.heading = Math.atan2(target[0] - state.px, target[1] - state.py);
+        const m = Math.min(d, SPEED * dt / 100);
+        state.px += Math.sin(state.heading) * m;
+        state.py += Math.cos(state.heading) * m;
+      }
+    }
+  } else {
+    if (state.keys.has("ArrowLeft")) state.heading -= 0.0025 * dt;
+    if (state.keys.has("ArrowRight")) state.heading += 0.0025 * dt;
+    const fwd = (state.keys.has("ArrowUp") ? 1 : 0) - (state.keys.has("ArrowDown") ? 1 : 0);
+    if (fwd) {
+      const m = fwd * SPEED * dt / 100;
+      state.px += Math.sin(state.heading) * m;
+      state.py += Math.cos(state.heading) * m;
+    }
+  }
+  STOPS.forEach(s => { if (!s.done && Math.hypot(s.x - state.px, s.y - state.py) < STOP_REACHED) s.done = true; });
+}
+
+function render() {
+  const t0 = performance.now();
+  drawn = 0; culled = 0;
+  drawMinimapGround();
+  if (state.variant === "A") variantA();
+  else if (state.variant === "B") variantB();
+  else variantC();
+  drawPlayer();
+  state.frameMs = state.frameMs * 0.9 + (performance.now() - t0) * 0.1;
+  drawWorld();
+  paintState();
+}
+
+function paintState() {
+  const n = nextStop();
+  const np = n ? worldToMini(n.x, n.y) : null;
+  const offscreen = np && Math.hypot(np.x, np.y) > MINI_R - 10;
+  const rows = [
+    ["variant", { A: "A — dotted trail", B: "B — next-leg chevrons", C: "C — ordered pins only" }[state.variant]],
+    ["player", Math.round(state.px) + ", " + Math.round(state.py) + " y"],
+    ["heading", Math.round((state.heading * 180 / Math.PI + 360) % 360) + "&deg;"],
+    ["minimap rotation", state.rotate ? "<span class='ok'>on</span>" : "off"],
+    ["view radius", Math.round(viewRadius()) + " y (zoom " + state.zoom + ")"],
+    ["yards per px", (viewRadius() / MINI_R).toFixed(2)],
+    ["next stop", n ? (nextStopIndex() + 1) + " " + n.name : "<span class='ok'>route complete</span>"],
+    ["distance to it", n ? Math.round(Math.hypot(n.x - state.px, n.y - state.py)) + " y" : "—"],
+    ["next stop onscreen", n ? (offscreen ? "<span class='warn'>no — rim indicator</span>" : "<span class='ok'>yes</span>") : "—"],
+    ["stops left", STOPS.filter(s => !s.done).length + " of " + STOPS.length],
+    ["marks drawn", String(drawn)],
+    ["marks culled", String(culled)],
+    ["draw cost", state.frameMs.toFixed(2) + " ms/frame"],
+  ];
+  document.getElementById("stateTable").innerHTML =
+    rows.map(r => "<tr><td>" + r[0] + "</td><td>" + r[1] + "</td></tr>").join("");
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(50, now - last); last = now;
+  step(dt); render();
+  requestAnimationFrame(frame);
+}
+
+// --- wiring ------------------------------------------------------------------
+function setVariant(v) {
+  state.variant = v;
+  document.querySelectorAll("[data-variant]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.variant === v)));
+  document.getElementById("variantName").textContent = "· variant " + v;
+  try {
+    const u = new URL(location.href); u.searchParams.set("variant", v);
+    history.replaceState(null, "", u);
+  } catch (e) { /* file:// can refuse; harmless */ }
+}
+function reset() {
+  buildRoute();
+  state.px = PATH[0][0]; state.py = PATH[0][1]; state.heading = 0;
+}
+
+const zoomSel = document.getElementById("zoom");
+ZOOM_DIAMETERS.forEach((d, i) => {
+  const o = document.createElement("option");
+  o.value = i; o.textContent = i + " (" + Math.round(d / 2) + "y)";
+  zoomSel.appendChild(o);
+});
+zoomSel.value = state.zoom;
+zoomSel.onchange = e => state.zoom = +e.target.value;
+
+const spacing = document.getElementById("spacing");
+spacing.value = state.spacing;
+document.getElementById("spacingV").textContent = state.spacing;
+spacing.oninput = e => { state.spacing = +e.target.value; document.getElementById("spacingV").textContent = state.spacing; };
+
+document.getElementById("stress").onchange = e => { state.stress = +e.target.value; reset(); };
+document.querySelectorAll("[data-variant]").forEach(b => b.onclick = () => setVariant(b.dataset.variant));
+const btnRotate = document.getElementById("btnRotate"), btnAuto = document.getElementById("btnAuto");
+btnRotate.onclick = () => { state.rotate = !state.rotate; btnRotate.setAttribute("aria-pressed", String(state.rotate)); };
+btnAuto.onclick = () => { state.auto = !state.auto; btnAuto.setAttribute("aria-pressed", String(state.auto)); };
+document.getElementById("btnStray").onclick = () => {
+  const a = Math.random() * Math.PI * 2;
+  state.px += Math.cos(a) * 260; state.py += Math.sin(a) * 260;
+};
+document.getElementById("btnReset").onclick = reset;
+
+addEventListener("keydown", e => {
+  if (e.key === " ") { btnAuto.click(); e.preventDefault(); return; }
+  if (e.key.startsWith("Arrow")) { state.keys.add(e.key); state.auto = false; btnAuto.setAttribute("aria-pressed", "false"); e.preventDefault(); }
+});
+addEventListener("keyup", e => state.keys.delete(e.key));
+
+buildRoute();
+reset();
+setVariant(new URL(location.href).searchParams.get("variant") || "A");
+btnAuto.setAttribute("aria-pressed", "true");
+btnRotate.setAttribute("aria-pressed", "false");
+requestAnimationFrame(frame);
+</script>
