@@ -7,4 +7,5 @@
 ## SavedVariables: ExploreAzerothDB
 
 Data\OpenMapExplore.lua
+Data\OpenMapReveal.lua
 Core.lua
