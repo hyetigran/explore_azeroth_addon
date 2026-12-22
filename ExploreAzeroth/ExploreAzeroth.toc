@@ -9,3 +9,4 @@
 Data\OpenMapExplore.lua
 Data\OpenMapReveal.lua
 Core.lua
+Prototype_Trail.lua

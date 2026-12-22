@@ -1,7 +1,42 @@
 -- Minimal WoW API stub, enough to run the probe outside the game.
 local ns = {}
 SlashCmdList = {}
-function CreateFrame() return { RegisterEvent = function() end, SetScript = function() end } end
+local scripts = {}
+function CreateFrame()
+  return {
+    RegisterEvent = function() end,
+    SetScript = function(self, which, fn) scripts[which] = fn end,
+  }
+end
+
+-- Minimap stub, for the trail prototype. Textures record nothing; the point is
+-- to catch nil-indexing and arithmetic errors before they cost a game launch.
+local function makeTexture()
+  local t = {}
+  function t:SetDrawLayer() end
+  function t:SetAtlas(a) self.atlas = a end
+  function t:GetAtlas() return self.atlas end
+  function t:SetTexture(v) self.tex = v end
+  function t:GetTexture() return self.tex end
+  function t:SetColorTexture() end
+  function t:SetSize() end
+  function t:SetAlpha() end
+  function t:ClearAllPoints() end
+  function t:SetPoint() end
+  function t:Show() self.shown = true end
+  function t:Hide() self.shown = false end
+  return t
+end
+Minimap = {
+  CreateTexture = function() return makeTexture() end,
+  GetWidth = function() return 140 end,
+  GetZoom = function() return 2 end,
+}
+local CVARS = { rotateMinimap = "1", minimapZoom = "2", minimapInsideZoom = "0" }
+function GetCVar(k) return CVARS[k] end
+function GetPlayerFacing() return 1.2 end
+function debugprofilestop() return os.clock() * 1000 end
+C_Minimap = {}
 function GetBuildInfo() return "1.60.1", "71427", "Dec 16 2026", 16001 end
 function UnitName() return "Probey" end
 function UnitLevel() return 23 end
@@ -13,6 +48,7 @@ local CURRENT_UIMAP = 1426 -- Dun Morogh
 C_Map = {
   GetBestMapForUnit = function() return CURRENT_UIMAP end,
   GetPlayerMapPosition = function() return { GetXY = function() return 0.42, 0.71 end } end,
+  GetMapWorldSize = function() return 2200, 1500 end,
   -- Pretend the live art is the newer 21xx one for most zones, as predicted.
   GetMapArtID = function(uiMapID)
     local map = { [1426] = 2160 }
@@ -66,7 +102,15 @@ local function run(path) assert(loadfile(path))("ExploreAzeroth", ns) end
 run("ExploreAzeroth/Data/OpenMapExplore.lua")
 run("ExploreAzeroth/Data/OpenMapReveal.lua")
 run("ExploreAzeroth/Core.lua")
+run("ExploreAzeroth/Prototype_Trail.lua")
 
 SlashCmdList.EXPLOREAZEROTH("")
+
+-- Trail prototype (#9): start it, drive a few frames, then report.
+realprint("\n--- trail prototype dry run ---")
+SlashCmdList.EATRAIL("")
+for _ = 1, 5 do scripts.OnUpdate() end
+SlashCmdList.EATRAIL("report")
+SlashCmdList.EATRAIL("")
 realprint("\n[harness] chat lines: " .. lines)
 realprint("[harness] report.sweep rows: " .. #(ExploreAzerothDB.report.sweep or {}))
