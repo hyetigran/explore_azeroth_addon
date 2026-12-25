@@ -70,61 +70,6 @@ local function probeExploration()
 	end
 end
 
--- THE join test. A Stranglethorn sample showed the client returning 128x128 at (241,92) where the
--- vendored table has 90:80 at the same offset: the client reports padded *texture* dimensions, the
--- table stores the overlay's true size. So "w:h:x:y" never matches byte-for-byte, but the offset
--- pair does -- and offsets were unique within that zone. Verify that holds generally: if it does,
--- unexplored = the zone's pieces minus the explored offsets, with no criteria join needed at all.
-local function probeJoin()
-	local data = ns and ns.MapExplore
-	local uiMapID = C_Map.GetBestMapForUnit("player")
-	if not data or not uiMapID then return end
-
-	local art
-	for _, info in pairs(data.achievements) do
-		if info[1] == uiMapID then art = info[2] break end
-	end
-	local pieces = art and data.pieces[art]
-	if not pieces then
-		say("join: no vendored pieces for uiMap %d", uiMapID)
-		return
-	end
-
-	-- Index the table's pieces by offset, and check offsets really are unique.
-	local byOffset, total, collisions = {}, 0, 0
-	for key in pairs(pieces) do
-		local w, h, x, y = key:match("^(%d+):(%d+):(%d+):(%d+)$")
-		if x then
-			local off = x .. ":" .. y
-			if byOffset[off] then collisions = collisions + 1 end
-			byOffset[off] = key
-			total = total + 1
-		end
-	end
-	say("join: %d vendored pieces, %d offset collision(s)%s", total, collisions,
-		collisions > 0 and " |cffff0000(offset is NOT a unique key)|r" or " |cff00ff00(offset unique)|r")
-
-	local textures = C_MapExplorationInfo.GetExploredMapTextures(uiMapID) or {}
-	local exact, offsetOnly, unmatched = 0, 0, {}
-	for _, tex in ipairs(textures) do
-		local full = ("%d:%d:%d:%d"):format(tex.textureWidth, tex.textureHeight, tex.offsetX, tex.offsetY)
-		local off = ("%d:%d"):format(tex.offsetX, tex.offsetY)
-		if pieces[full] then
-			exact = exact + 1
-		elseif byOffset[off] then
-			offsetOnly = offsetOnly + 1
-		elseif #unmatched < 4 then
-			unmatched[#unmatched + 1] = full
-		end
-	end
-	say("join: %d explored -> %d exact, %d offset-only, %d unmatched",
-		#textures, exact, offsetOnly, #textures - exact - offsetOnly)
-	for _, u in ipairs(unmatched) do
-		say("  |cffff0000unmatched|r: %s", u)
-	end
-	say("join: %d piece(s) unexplored by this method", total - exact - offsetOnly)
-end
-
 -- #4 and #12: criteria should be enumerable, per-character, with assetID as a WorldMapOverlay.ID.
 local function probeCriteria(achievementID)
 	local _, name = GetAchievementInfo(achievementID)
@@ -280,111 +225,114 @@ local function probeTables(report)
 	}
 end
 
--- THE end-to-end test, swept over every Zone rather than just the current one.
--- For each Zone: does `full - explored` (joined on the offset pair) agree with
--- what the achievement says is still missing? If those two numbers match
--- everywhere, v1's data layer is proven.
-local function probeSweep(report)
-	local explore, reveal = ns.MapExplore, ns.MapReveal
+-- THE recorder (issue #15). Offline analysis of the two vendored tables showed the
+-- earlier offset-vs-vendored-art join was joining against the WRONG art generation:
+-- the one live sample the last run captured, 128x128 at (241,92) in Stranglethorn,
+-- is byte-identical to MapReveal[2160]'s "128:128:241:92" -- the *live* art -- while
+-- the vendored 1238 art stores "90:80:241:92". So the padding mismatch was an
+-- artefact, not a fact, and the exact key should match once the art is right.
+--
+-- Rather than test that one hypothesis and burn a launch if it is wrong, this
+-- records the RAW material for every candidate join rule and lets the rules be
+-- settled offline. Per zone it captures the client's texture keys verbatim, every
+-- criterion (including criteriaID, return 10, which MapRevealCriteria is keyed on),
+-- and each vendored piece's areaIDs resolved to names -- the name join being the
+-- one bridge that does not depend on map art at all.
+local function probeRecord(report)
+	local explore, reveal, crit = ns.MapExplore, ns.MapReveal, ns.MapRevealCriteria
 	if not (explore and reveal) then return end
 
-	local rows, agree, disagree, noFull = {}, 0, 0, 0
-	local totalCollisions = 0
-	for achID, info in pairs(explore.achievements) do
-		local uiMapID, art = info[1], info[2]
-		local _, achName = GetAchievementInfo(achID)
-		local pieces = explore.pieces[art]
-		local full = reveal[art]
-		local nCrit = GetAchievementNumCriteria(achID) or 0
-		local doneCrit = 0
-		for i = 1, nCrit do
-			local _, _, completed = GetAchievementCriteriaInfo(achID, i)
-			if completed then doneCrit = doneCrit + 1 end
-		end
+	local zones = {}
+	local exactAll, exactHit, keyMiss = 0, 0, 0
+	local liveMissing, critIdMiss = 0, 0
 
-		local row = {
-			ach = achID, name = achName, uiMapID = uiMapID, art = art,
-			nCrit = nCrit, doneCrit = doneCrit,
-			nPieces = count(pieces), nFull = count(full),
+	for achID, info in pairs(explore.achievements) do
+		local uiMapID, vArt = info[1], info[2]
+		local _, achName = GetAchievementInfo(achID)
+		local liveArt = C_Map.GetMapArtID and C_Map.GetMapArtID(uiMapID) or nil
+		if not liveArt then liveMissing = liveMissing + 1 end
+
+		local z = {
+			ach = achID, name = achName, uiMapID = uiMapID,
+			vArt = vArt, liveArt = liveArt,
+			nVendored = count(explore.pieces[vArt]),
+			nRevealVendored = count(reveal[vArt]),
+			nRevealLive = liveArt and count(reveal[liveArt]) or nil,
+			nCritTable = liveArt and crit and count(crit[liveArt]) or nil,
+			explored = {}, criteria = {}, pieces = {},
 		}
 
-		if not full then
-			noFull = noFull + 1
-			row.note = "no MapReveal entry"
-		else
-			local byOffset, collisions = indexByOffset(full)
-			totalCollisions = totalCollisions + collisions
-			row.collisions = collisions
-
-			local textures = C_MapExplorationInfo.GetExploredMapTextures(uiMapID) or {}
-			local matched, unmatched = {}, 0
-			for _, tex in ipairs(textures) do
-				local off = ("%d:%d"):format(tex.offsetX, tex.offsetY)
-				local key = byOffset[off]
-				if key then matched[key] = true else unmatched = unmatched + 1 end
+		-- 1. The client's explored textures, keys recorded VERBATIM (and the raw
+		--    fields alongside, so nothing is lost to the key format).
+		for _, tex in ipairs(C_MapExplorationInfo.GetExploredMapTextures(uiMapID) or {}) do
+			local key = ("%d:%d:%d:%d"):format(tex.textureWidth, tex.textureHeight, tex.offsetX, tex.offsetY)
+			z.explored[#z.explored + 1] = {
+				key = key, w = tex.textureWidth, h = tex.textureHeight,
+				x = tex.offsetX, y = tex.offsetY,
+			}
+			-- Headline check: does the verbatim key hit the LIVE art's full set?
+			exactAll = exactAll + 1
+			if liveArt and reveal[liveArt] and reveal[liveArt][key] then
+				exactHit = exactHit + 1
+			else
+				keyMiss = keyMiss + 1
+				if #(z.exploredMisses or {}) < 6 then
+					z.exploredMisses = z.exploredMisses or {}
+					z.exploredMisses[#z.exploredMisses + 1] = key
+				end
 			end
-			row.nExplored = #textures
-			row.matched = count(matched)
-			row.unmatched = unmatched
-			row.unexplored = row.nFull - row.matched
-			-- The claim under test: pieces still unexplored == criteria still incomplete.
-			row.critRemaining = nCrit - doneCrit
-			row.agrees = (row.unexplored == row.critRemaining)
-			if row.agrees then agree = agree + 1 else disagree = disagree + 1 end
 		end
-		rows[#rows + 1] = row
+
+		-- 2. Every criterion, with criteriaID (return 10) -- the key MapRevealCriteria uses.
+		local n = GetAchievementNumCriteria(achID) or 0
+		for i = 1, n do
+			local str, cType, completed, _, _, _, _, assetID, _, criteriaID =
+				GetAchievementCriteriaInfo(achID, i)
+			if criteriaID == nil then critIdMiss = critIdMiss + 1 end
+			z.criteria[#z.criteria + 1] = {
+				i = i, name = str, cType = cType, completed = completed and true or false,
+				assetID = assetID, criteriaID = criteriaID,
+			}
+		end
+
+		-- 3. Each vendored piece with its areaIDs resolved to names, for the name join.
+		for key, p in pairs(explore.pieces[vArt] or {}) do
+			local areaIDs, areaNames = p[2], {}
+			for _, aid in ipairs(areaIDs or {}) do
+				local nm = C_Map and C_Map.GetAreaInfo and C_Map.GetAreaInfo(aid)
+				areaNames[#areaNames + 1] = nm or ("?" .. tostring(aid))
+			end
+			z.pieces[key] = { areaIDs = areaIDs, areaNames = areaNames, x = p[3], y = p[4],
+			                  indoor = p.indoor and true or nil }
+		end
+
+		zones[#zones + 1] = z
 	end
 
-	table.sort(rows, function(a, b) return (a.name or "") < (b.name or "") end)
-	say("sweep: %d zone(s) agree (unexplored == criteria remaining), %d disagree, %d without MapReveal data",
-		agree, disagree, noFull)
-	say("sweep: %d offset collision(s) across all arts%s", totalCollisions,
-		totalCollisions == 0 and " |cff00ff00(offset join is safe)|r" or " |cffff0000(JOIN KEY UNSAFE)|r")
-	for _, r in ipairs(rows) do
-		if not r.agrees then
-			say("  |cffffff00%s|r (ach %d, art %d): full=%d explored=%d matched=%d unmatched=%d -> unexplored=%s, criteria %d/%d%s",
-				tostring(r.name), r.ach, r.art, r.nFull or 0, r.nExplored or 0, r.matched or 0,
-				r.unmatched or 0, tostring(r.unexplored), r.doneCrit, r.nCrit,
-				r.note and (" -- " .. r.note) or "")
-		end
-	end
-	report.sweep = rows
-	report.sweepSummary = { agree = agree, disagree = disagree, noFull = noFull, collisions = totalCollisions }
-end
+	table.sort(zones, function(a, b) return (a.name or "") < (b.name or "") end)
+	report.zones = zones
+	report.recordSummary = {
+		exploredTextures = exactAll, exactKeyHits = exactHit, exactKeyMisses = keyMiss,
+		zonesWithoutLiveArt = liveMissing, criteriaWithoutCriteriaID = critIdMiss,
+	}
 
--- MapRevealCriteria exists only for the arts where a piece is not its own place.
--- Check it joins to live criteria ids for the current zone.
-local function probeCriteriaJoin(report)
-	local crit = ns.MapRevealCriteria
-	local explore = ns.MapExplore
-	if not (crit and explore) then return end
-	local uiMapID = C_Map.GetBestMapForUnit("player")
-	if not uiMapID then return end
+	say("record: %d zone(s) captured", #zones)
+	say("record: %d explored texture(s); |cff00ff00%d|r match MapReveal[liveArt] exactly, |cffff0000%d|r miss",
+		exactAll, exactHit, keyMiss)
+	say("  (the whole art-join question turns on that line: %s)",
+		keyMiss == 0 and "|cff00ff00EXACT KEY JOIN CONFIRMED|r" or "|cffffff00partial -- see SavedVariables|r")
+	say("record: %d zone(s) with no live art, %d criterion(a) with no criteriaID", liveMissing, critIdMiss)
 
-	for achID, info in pairs(explore.achievements) do
-		if info[1] == uiMapID then
-			local art = info[2]
-			local joins = crit[art]
-			if not joins then
-				say("criteria join: art %d has no MapRevealCriteria entry (piece is its own place)", art)
-				report.criteriaJoin = { art = art, present = false }
-				return
-			end
-			-- Every value is { achievementID, criteriaID }; confirm the achievement
-			-- ids are real and resolve criteriaID back through the live API.
-			local n, sameAch, otherAch = 0, 0, {}
-			for _, v in pairs(joins) do
-				n = n + 1
-				if v[1] == achID then sameAch = sameAch + 1
-				elseif #otherAch < 3 then otherAch[#otherAch + 1] = v[1] end
-			end
-			say("criteria join: art %d has %d piece->criterion entries, %d on ach %d", art, n, sameAch, achID)
-			for _, o in ipairs(otherAch) do say("  cross-achievement entry: ach %d", o) end
-			report.criteriaJoin = { art = art, present = true, n = n, sameAch = sameAch, otherAch = otherAch }
-			return
+	-- Per-zone one-liners only where something disagrees, to keep the chat readable.
+	for _, z in ipairs(zones) do
+		if z.exploredMisses then
+			say("  |cffffff00%s|r (vArt %d, liveArt %s): %d/%d explored keys miss; e.g. %s",
+				tostring(z.name), z.vArt, tostring(z.liveArt), #z.exploredMisses, #z.explored,
+				z.exploredMisses[1])
 		end
 	end
 end
+
 -- ---------------------------------------------------------------------------
 -- Output. Pasting 40+ lines out of WoW's chat frame is miserable, so the probe
 -- also stashes a structured report in SavedVariables. Run /ea, then log out (the
@@ -416,9 +364,7 @@ SlashCmdList.EXPLOREAZEROTH = function(msg)
 	probeTables(report)
 	probeArtRemap(report)
 	probeVendoredData()
-	probeJoin()
-	probeCriteriaJoin(report)
-	probeSweep(report)
+	probeRecord(report)
 
 	-- The two continent rollups: expected to carry type-8 criteria pointing at
 	-- child achievements, not type-43 overlay criteria.
